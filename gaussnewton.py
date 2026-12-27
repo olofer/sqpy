@@ -32,6 +32,20 @@
 # space of C, and the damping acts on the full step. Multipliers y are recovered
 # from the stationarity condition of the same damped problem.
 #
+# Square-system Newton (keyword method = 'newton'): R must return a square
+# residual (r has the same size as x), and each step solves the Newton system
+#
+#   (J + sigma I) dx = -r
+#
+# with sigma = 1/tau0. The default tau0 = None gives the pure Newton step
+# (sigma = 0). A finite tau0 gives pseudo-time continuation: tau starts at tau0,
+# grows with the residual reduction (SER: tau <- tau * |r_k| / |r_{k+1}|, capped
+# at tau_max), and is halved whenever a step fails the Armijo test on 0.5 |r|^2.
+# tau0 is in absolute units, so the caller must choose it relative to the size
+# of J. Weights only affect the merit function. Only the dense/sparse factor
+# 'normal' applies, and lam/lam_mode are ignored. Equality constraints and bounds
+# are not supported. The Gauss-Newton path is unchanged.
+#
 # Run basic tests like so:
 #
 #   python3 gaussnewton.py --check
@@ -41,6 +55,7 @@
 # https://docs.scipy.org/doc/scipy/reference/sparse.linalg.html
 #
 
+import warnings
 import numpy as np
 import scipy.linalg as scila
 import scipy.sparse as scis
@@ -214,13 +229,125 @@ def _make_constraints(constraints, nx, sparse):
   assert C.shape[0] == d.size and d.size > 0
   return C, d
 
-def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse, factor):
+# Solves (J + sigma I) dx = -r for a square J. Returns NaNs if the solve fails.
+def _newton_step(J, r, sigma, sparse):
+  n = r.size
+  if sparse:
+    A = J.tocsc()
+    if sigma > 0.0:
+      A = A + sigma * scis.identity(n, format = 'csc')
+    with warnings.catch_warnings():
+      warnings.simplefilter('ignore', scisl.MatrixRankWarning)
+      return scisl.spsolve(A, -r)
+  A = J + sigma * np.eye(n)
+  try:
+    return np.linalg.solve(A, -r)
+  except np.linalg.LinAlgError:
+    return np.full(n, np.nan)
+
+def _newton(R, x, r, J, w, line_search, kmax, epstop, eta, verbose, sparse, tau0, tau_max):
+  thrR = epstop * (1.0 + np.max(np.abs(r)))
+  tau = tau0
+  k = 0
+  isConverged = False
+  criterion = None
+  while True:
+    f = _objective(r, w)
+    g = np.asarray(J.T @ (w * r)).ravel()
+    rinf = np.max(np.abs(r))
+
+    if verbose:
+      print('k={} : fx = {:.6e}, res1 = {:.3e}, tau = {:.3e}'.format(k, f, rinf, np.inf if tau is None else tau))
+
+    if rinf <= thrR:
+      isConverged = True
+      criterion = 'residual'
+      break
+
+    if k == kmax:
+      break
+
+    if tau is None:
+      dx = _newton_step(J, r, 0.0, sparse)
+      if not np.all(np.isfinite(dx)):
+        criterion = 'singular'
+        break
+      xt = x + eta * dx
+      rt, Jt = R(xt)
+      if line_search and np.sum(g * dx) < 0.0:
+        slope = np.sum(g * dx)
+        alpha = eta
+        ft = _objective(rt, w)
+        nback = 0
+        while ft > f + 1.0e-4 * alpha * slope and nback < 30:
+          alpha *= 0.5
+          nback += 1
+          xt = x + alpha * dx
+          rt, Jt = R(xt)
+          ft = _objective(rt, w)
+        if ft > f + 1.0e-4 * alpha * slope:
+          criterion = 'linesearch'
+          break
+    else:
+      nback = 0
+      while True:
+        dx = _newton_step(J, r, 1.0 / tau, sparse)
+        slope = np.sum(g * dx)
+        if np.all(np.isfinite(dx)) and slope < 0.0:
+          xt = x + eta * dx
+          rt, Jt = R(xt)
+          if _objective(rt, w) <= f + 1.0e-4 * eta * slope:
+            break
+        nback += 1
+        if nback > 30:
+          break
+        tau *= 0.5
+      if nback > 30:
+        criterion = 'linesearch'
+        break
+
+    rold = np.linalg.norm(r)
+    rnew = np.linalg.norm(rt)
+    if tau is not None and rnew > 0.0:
+      tau = min(tau_max, tau * rold / rnew)
+
+    x = xt
+    r = rt
+    J = Jt
+    k += 1
+
+  return { 'iters' : k,
+           'converged' : isConverged,
+           'criterion' : criterion,
+           'sparse' : sparse,
+           'method' : 'newton',
+           'factor' : None,
+           'x' : x,
+           'fx' : f,
+           'res1' : rinf,
+           'rnorm' : np.sqrt(np.sum(w * r * r)),
+           'lam_final' : 0.0 if tau is None else 1.0 / tau,
+           'tau_final' : np.inf if tau is None else tau,
+           'y' : None,
+           'resC' : 0.0,
+           'active' : np.zeros(x.size, dtype = bool) }
+
+def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse, factor, method, tau0, tau_max):
   assert callable(R)
   assert x0 is not None
   assert lam_mode in ('relative', 'absolute')
   assert factor in ('normal', 'qr', 'svd')
+  assert method in ('gn', 'newton')
   assert lam >= 0.0
   assert 0.0 < eta <= 1.0
+  if method == 'newton':
+    assert constraints is None, 'method = newton does not support constraints'
+    assert bounds is None, 'method = newton does not support bounds'
+    assert factor == 'normal', 'method = newton does not use factor'
+    assert tau0 is None or tau0 > 0.0
+    assert tau_max > 0.0
+  else:
+    assert tau0 is None, 'tau0 requires method = newton'
 
   x = np.array(x0, dtype = float).ravel()
   assert np.all(np.isfinite(x))
@@ -244,6 +371,10 @@ def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_searc
 
   w = np.ones(nr) if weights is None else np.array(weights, dtype = float).ravel()
   assert w.shape == (nr, ) and np.all(np.isfinite(w)) and np.all(w >= 0.0)
+
+  if method == 'newton':
+    assert nr == nx, 'method = newton requires a square residual'
+    return _newton(R, x, r, J, w, line_search, kmax, epstop, eta, verbose, useSparse, tau0, tau_max)
 
   C, d = _make_constraints(constraints, nx, useSparse)
 
@@ -348,6 +479,8 @@ def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_searc
           'converged' : isConverged,
           'criterion' : criterion,
           'sparse' : useSparse,
+          'method' : 'gn',
+          'tau_final' : None,
           'factor' : factor,
           'x' : x,
           'fx' : f,
@@ -365,14 +498,14 @@ def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_searc
 #
 # Automatic simple common interface
 #
-def solve(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False, factor = 'normal'):
-  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse = None, factor = factor)
+def solve(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False, factor = 'normal', method = 'gn', tau0 = None, tau_max = 1.0e10):
+  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, None, factor, method, tau0, tau_max)
 
-def solveDense(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False, factor = 'normal'):
-  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse = False, factor = factor)
+def solveDense(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False, factor = 'normal', method = 'gn', tau0 = None, tau_max = 1.0e10):
+  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, False, factor, method, tau0, tau_max)
 
-def solveSparse(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False, factor = 'normal'):
-  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse = True, factor = factor)
+def solveSparse(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False, factor = 'normal', method = 'gn', tau0 = None, tau_max = 1.0e10):
+  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, True, factor, method, tau0, tau_max)
 
 # BEGIN TEST/MAIN CODE
 
@@ -380,7 +513,7 @@ if __name__ == '__main__':
 
   import argparse
   import sys
-  from scipy.optimize import least_squares, lsq_linear, minimize
+  from scipy.optimize import least_squares, lsq_linear, minimize, root
 
   parser = argparse.ArgumentParser()
   parser.add_argument('--dim', type = int, default = 20, help = 'dimension of test problems')
@@ -517,13 +650,73 @@ if __name__ == '__main__':
     res = solver(linear_residual(A, b, sparse), x0 = np.zeros(dim), constraints = (Cs, C @ xfix), bounds = (xfix, xfix), epstop = eps)
     check(tag + ' all fixed with equality', res['converged'] and np.array_equal(res['x'], xfix) and res['resC'] < tolx and np.all(np.isfinite(res['y'])))
 
+  def run_newton_suite(sparse):
+    tag = 'newton-sparse' if sparse else 'newton-dense'
+    solver = (lambda R, **kw: solveSparse(R, method = 'newton', **kw)) if sparse else (lambda R, **kw: solveDense(R, method = 'newton', **kw))
+    dim = args.dim
+    eps = args.eps
+    tolx = 100.0 * eps
+
+    rng = np.random.default_rng(11)
+    A = rng.standard_normal((dim, dim)) + dim * np.eye(dim)
+    b = rng.standard_normal(dim)
+
+    def square_linear(A, b):
+      def R(x):
+        return A @ x - b, (scis.csr_matrix(A) if sparse else A)
+      return R
+
+    res = solver(square_linear(A, b), x0 = np.zeros(dim), eta = 1.0, epstop = eps)
+    xref = np.linalg.solve(A, b)
+    check(tag + ' linear one step', res['converged'] and res['method'] == 'newton' and res['sparse'] == sparse and relerr(res['x'], xref) < tolx and res['iters'] == 1, 'iters = {}'.format(res['iters']))
+
+    Asp = scis.csr_matrix(dim * scis.identity(dim) + scis.random(dim, dim, density = 0.1, random_state = 12))
+    B = scis.csr_matrix(scis.random(dim, dim, density = 0.2, random_state = 13))
+    b = rng.standard_normal(dim)
+    epsn = 3.0
+
+    def nonlinear_square(x):
+      t = np.tanh(B @ x)
+      J = Asp + epsn * (scis.diags(1.0 - t * t) @ B)
+      return Asp @ x - b + epsn * t, (scis.csr_matrix(J) if sparse else J.toarray())
+
+    x0 = np.zeros(dim)
+    ref = root(lambda x: nonlinear_square(x)[0], x0, jac = lambda x: scis.csr_matrix(nonlinear_square(x)[1]).toarray(), method = 'hybr', tol = 1.0e-14)
+    res = solver(nonlinear_square, x0 = x0, epstop = eps, kmax = 100)
+    check(tag + ' nonlinear', np.max(np.abs(ref.fun)) < tolx and res['converged'] and relerr(res['x'], ref.x) < tolx, 'iters = {}'.format(res['iters']))
+
+    def atan_residual(x):
+      if sparse:
+        return np.arctan(x), scis.diags(1.0 / (1.0 + x * x))
+      return np.arctan(x), np.diag(1.0 / (1.0 + x * x))
+
+    x0 = 2.0 * np.ones(dim)
+    res = solver(atan_residual, x0 = x0, kmax = 8, epstop = eps)
+    check(tag + ' atan pure newton fails from x0 = 2', not res['converged'], 'criterion = {}'.format(res['criterion']))
+
+    res = solver(atan_residual, x0 = x0, line_search = True, kmax = 200, epstop = eps)
+    check(tag + ' atan pure newton with line search', res['converged'] and relerr(res['x'], np.zeros(dim)) < tolx, 'iters = {}'.format(res['iters']))
+
+    res = solver(atan_residual, x0 = x0, tau0 = 1.0, kmax = 200, epstop = eps)
+    check(tag + ' atan pseudo-time converges', res['converged'] and relerr(res['x'], np.zeros(dim)) < tolx, 'iters = {}, tau = {:.3e}'.format(res['iters'], res['tau_final']))
+
+    pure = solver(nonlinear_square, x0 = x0 * 0.0, epstop = eps, kmax = 100)
+    big = solver(nonlinear_square, x0 = x0 * 0.0, tau0 = 1.0e14, tau_max = 1.0e20, epstop = eps, kmax = 100)
+    check(tag + ' huge tau0 matches pure newton', pure['converged'] and big['converged'] and big['iters'] == pure['iters'] and relerr(big['x'], pure['x']) < tolx, 'iters = {}'.format(big['iters']))
+
+    pt = solver(nonlinear_square, x0 = x0 * 0.0, tau0 = 1.0, epstop = eps, kmax = 100)
+    check(tag + ' pseudo-time nonlinear root', pt['converged'] and relerr(pt['x'], ref.x) < tolx, 'iters = {}, tau = {:.3e}'.format(pt['iters'], pt['tau_final']))
+
   if args.sparse:
     run_suite(True)
+    run_newton_suite(True)
   else:
     run_suite(False, 'normal')
     run_suite(False, 'qr')
     run_suite(False, 'svd')
     run_suite(True)
+    run_newton_suite(False)
+    run_newton_suite(True)
 
   rng, A, D, b = make_problem(args.dim, 5)
   try:
@@ -551,6 +744,19 @@ if __name__ == '__main__':
   check('solveDense rejects unknown factor', rejects(lambda: solveDense(linear_residual(A, b, False), x0 = np.zeros(args.dim), factor = 'lu')))
   check('solveDense rejects factor on sparse Jacobian', rejects(lambda: solveDense(linear_residual(A, b, True), x0 = np.zeros(args.dim), factor = 'qr')))
   check('solveSparse rejects factor qr', rejects(lambda: solveSparse(linear_residual(A, b, True), x0 = np.zeros(args.dim), factor = 'qr')))
+
+  n = args.dim
+  Asq = rng.standard_normal((n, n)) + n * np.eye(n)
+  bsq = rng.standard_normal(n)
+  Rsq = lambda x: (Asq @ x - bsq, Asq)
+  Cn = rng.standard_normal((1, n))
+  check('newton rejects non-square residual', rejects(lambda: solveDense(linear_residual(A, b, False), x0 = np.zeros(n), method = 'newton')))
+  check('newton rejects equality constraints', rejects(lambda: solveDense(Rsq, x0 = np.zeros(n), method = 'newton', constraints = (Cn, np.zeros(1)))))
+  check('newton rejects bounds', rejects(lambda: solveDense(Rsq, x0 = np.zeros(n), method = 'newton', bounds = (-1.0, 1.0))))
+  check('newton rejects factor qr', rejects(lambda: solveDense(Rsq, x0 = np.zeros(n), method = 'newton', factor = 'qr')))
+  check('newton rejects tau0 <= 0', rejects(lambda: solveDense(Rsq, x0 = np.zeros(n), method = 'newton', tau0 = 0.0)))
+  check('gn rejects tau0', rejects(lambda: solveDense(Rsq, x0 = np.zeros(n), tau0 = 1.0)))
+  check('unknown method rejected', rejects(lambda: solve(Rsq, x0 = np.zeros(n), method = 'bfgs')))
 
   n = args.dim
   rng = np.random.default_rng(7)
