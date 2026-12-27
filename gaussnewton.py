@@ -16,6 +16,22 @@
 # The Levenberg-Marquardt damping lam is relative to mean(diag(J' W J)) by
 # default, or absolute with lam_mode = 'absolute'.
 #
+# Linear step (keyword factor, dense Jacobians only):
+#
+#   factor = 'normal' (default) : solve the normal equations (J'WJ + lam I) dx = -J'Wr
+#                                 by KKT / direct solve. Squares the condition number.
+#   factor = 'qr'               : solve the damped least-squares problem
+#                                 min |W^1/2 (J dx + r)|^2 + lam |dx|^2 by QR, without
+#                                 forming J'WJ. Recommended dense option.
+#   factor = 'svd'              : same problem by SVD of the weighted Jacobian. Also
+#                                 reports the singular values and numerical rank in
+#                                 the result ('svals', 'rank'), for diagnostics.
+#
+# With equality constraints, the QR and SVD paths use the null-space method: the
+# constraints are satisfied exactly by a particular step plus a step in the null
+# space of C, and the damping acts on the full step. Multipliers y are recovered
+# from the stationarity condition of the same damped problem.
+#
 # Run basic tests like so:
 #
 #   python3 gaussnewton.py --check
@@ -26,6 +42,7 @@
 #
 
 import numpy as np
+import scipy.linalg as scila
 import scipy.sparse as scis
 import scipy.sparse.linalg as scisl
 
@@ -42,10 +59,9 @@ def _normal_eqs(J, r, w):
     H = (J.T * w) @ J
   return g, H
 
-def _effective_lam(H, lam, lam_mode):
+def _effective_lam(diagH, lam, lam_mode):
   if lam_mode == 'absolute':
     return lam
-  diagH = H.diagonal() if scis.issparse(H) else np.diag(H)
   scale = np.mean(diagH)
   if not np.isfinite(scale) or scale <= 0.0:
     return lam
@@ -107,6 +123,71 @@ def _kkt_step(H, g, lam_eff, C, cres, free, sparse):
   dx[idx] = sol[:nf]
   return dx, sol[nf:]
 
+# Solves min |A u + c|^2 + lam |u|^2 without forming A'A.
+# Returns (u, svals, rank); svals and rank are None unless factor == 'svd'.
+def _damped_lstsq(A, c, lam, factor):
+  nc = A.shape[1]
+  if factor == 'svd':
+    U, s, Vt = np.linalg.svd(A, full_matrices = False)
+    tol = max(A.shape) * np.finfo(float).eps * s[0]
+    keep = s > tol
+    filt = np.zeros(s.size)
+    filt[keep] = s[keep] / (s[keep] ** 2 + lam)
+    u = -(Vt.T @ (filt * (U.T @ c)))
+    return u, s, int(np.sum(keep))
+  if lam == 0.0:
+    return np.linalg.lstsq(A, -c, rcond = None)[0], None, None
+  Q1, R1 = np.linalg.qr(A)
+  M = np.vstack((R1, np.sqrt(lam) * np.eye(nc)))
+  rhs = np.hstack((-(Q1.T @ c), np.zeros(nc)))
+  Q2, R2 = np.linalg.qr(M)
+  return scila.solve_triangular(R2, Q2.T @ rhs), None, None
+
+# Linear step for factor 'qr' or 'svd'. Returns (dx, y, (svals, rank)).
+# Unconstrained: damped least squares on the free variables.
+# Constrained: null-space method. dx = dxp + Z u, with dxp the minimum-norm
+# step satisfying Cf dxp = cres and Z an orthonormal null-space basis of Cf.
+# dxp is orthogonal to Z, so the damping lam |dx|^2 = lam |dxp|^2 + lam |u|^2
+# only penalizes u in the reduced problem.
+def _ls_step(J, r, w, g, lam, C, cres, free, factor):
+  n = g.size
+  idx = np.flatnonzero(free)
+  nf = idx.size
+  dx = np.zeros(n)
+
+  if nf == 0:
+    y = None
+    if C is not None:
+      y = np.linalg.lstsq(C.T, -g, rcond = None)[0]
+    return dx, y, (np.zeros(0), 0)
+
+  Jf = J[:, idx]
+  sw = np.sqrt(w)
+
+  if C is None:
+    dxf, svals, rank = _damped_lstsq(sw[:, None] * Jf, sw * r, lam, factor)
+    dx[idx] = dxf
+    return dx, None, (svals, rank)
+
+  Cf = C[:, idx]
+  Uc, sc, Vct = np.linalg.svd(Cf, full_matrices = True)
+  tolc = max(Cf.shape) * np.finfo(float).eps * sc[0]
+  rho = int(np.sum(sc > tolc))
+  dxp = Vct[:rho].T @ ((Uc[:, :rho].T @ cres) / sc[:rho])
+  Z = Vct[rho:].T
+
+  if Z.shape[1] == 0:
+    dxf = dxp
+    svals, rank = np.zeros(0), 0
+  else:
+    u, svals, rank = _damped_lstsq(sw[:, None] * (Jf @ Z), sw * (r + Jf @ dxp), lam, factor)
+    dxf = dxp + Z @ u
+
+  rhs_y = -(Jf.T @ (w * (r + Jf @ dxf)) + lam * dxf)
+  y = np.linalg.lstsq(Cf.T, rhs_y, rcond = None)[0]
+  dx[idx] = dxf
+  return dx, y, (svals, rank)
+
 def _make_bounds(bounds, nx):
   lb = np.full(nx, -np.inf)
   ub = np.full(nx, np.inf)
@@ -133,10 +214,11 @@ def _make_constraints(constraints, nx, sparse):
   assert C.shape[0] == d.size and d.size > 0
   return C, d
 
-def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse):
+def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse, factor):
   assert callable(R)
   assert x0 is not None
   assert lam_mode in ('relative', 'absolute')
+  assert factor in ('normal', 'qr', 'svd')
   assert lam >= 0.0
   assert 0.0 < eta <= 1.0
 
@@ -156,6 +238,8 @@ def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_searc
   useSparse = scis.issparse(J)
   if sparse is not None:
     assert useSparse == sparse, 'Jacobian sparsity does not match the requested solver'
+  if factor != 'normal':
+    assert not useSparse, 'factor = {} requires a dense Jacobian'.format(factor)
   assert J.shape == (nr, nx)
 
   w = np.ones(nr) if weights is None else np.array(weights, dtype = float).ravel()
@@ -169,13 +253,22 @@ def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_searc
   criterion = None
   while True:
     f = _objective(r, w)
-    g, H = _normal_eqs(J, r, w)
-    lam_eff = _effective_lam(H, lam, lam_mode)
+    if factor == 'normal':
+      g, H = _normal_eqs(J, r, w)
+      diagH = H.diagonal() if useSparse else np.diag(H)
+    else:
+      g = J.T @ (w * r)
+      diagH = np.sum(w[:, None] * J * J, axis = 0)
+    lam_eff = _effective_lam(diagH, lam, lam_mode)
     cres = None if C is None else d - C @ x
 
     released = False
     while True:
-      dx, y = _kkt_step(H, g, lam_eff, C, cres, ~W, useSparse)
+      if factor == 'normal':
+        dx, y = _kkt_step(H, g, lam_eff, C, cres, ~W, useSparse)
+        lin = None
+      else:
+        dx, y, lin = _ls_step(J, r, w, g, lam_eff, C, cres, ~W, factor)
       blocked = _at_bound_outward(x, dx, lb, ub) & ~W
       if np.any(blocked):
         W = W | blocked
@@ -251,30 +344,35 @@ def _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_searc
     W = W | hit
     k += 1
 
-  return { 'iters' : k,
-           'converged' : isConverged,
-           'criterion' : criterion,
-           'sparse' : useSparse,
-           'x' : x,
-           'fx' : f,
-           'res1' : res1,
-           'rnorm' : np.sqrt(np.sum(w * r * r)),
-           'lam_final' : lam_eff,
-           'y' : y,
-           'resC' : resC,
-           'active' : W.copy() }
+  out = { 'iters' : k,
+          'converged' : isConverged,
+          'criterion' : criterion,
+          'sparse' : useSparse,
+          'factor' : factor,
+          'x' : x,
+          'fx' : f,
+          'res1' : res1,
+          'rnorm' : np.sqrt(np.sum(w * r * r)),
+          'lam_final' : lam_eff,
+          'y' : y,
+          'resC' : resC,
+          'active' : W.copy() }
+  if factor == 'svd':
+    out['svals'] = lin[0]
+    out['rank'] = lin[1]
+  return out
 
 #
 # Automatic simple common interface
 #
-def solve(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False):
-  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse = None)
+def solve(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False, factor = 'normal'):
+  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse = None, factor = factor)
 
-def solveDense(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False):
-  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse = False)
+def solveDense(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False, factor = 'normal'):
+  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse = False, factor = factor)
 
-def solveSparse(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False):
-  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse = True)
+def solveSparse(R, x0 = None, weights = None, constraints = None, bounds = None, lam = 1.0e-10, lam_mode = 'relative', line_search = False, kmax = 50, epstop = 1.0e-6, eta = 0.95, verbose = False, factor = 'normal'):
+  return _gauss_newton(R, x0, weights, constraints, bounds, lam, lam_mode, line_search, kmax, epstop, eta, verbose, sparse = True, factor = factor)
 
 # BEGIN TEST/MAIN CODE
 
@@ -327,9 +425,11 @@ if __name__ == '__main__':
       return A @ x - b + eps * t, (scis.csr_matrix(J) if sparse else J.toarray())
     return R
 
-  def run_suite(sparse):
+  def run_suite(sparse, factor = 'normal'):
     tag = 'sparse' if sparse else 'dense'
-    solver = solveSparse if sparse else solveDense
+    if not sparse and factor != 'normal':
+      tag = tag + '-' + factor
+    solver = solveSparse if sparse else (lambda R, **kw: solveDense(R, factor = factor, **kw))
     dim = args.dim
     eps = args.eps
     tolx = 100.0 * eps
@@ -417,9 +517,13 @@ if __name__ == '__main__':
     res = solver(linear_residual(A, b, sparse), x0 = np.zeros(dim), constraints = (Cs, C @ xfix), bounds = (xfix, xfix), epstop = eps)
     check(tag + ' all fixed with equality', res['converged'] and np.array_equal(res['x'], xfix) and res['resC'] < tolx and np.all(np.isfinite(res['y'])))
 
-  modes = [True] if args.sparse else [False, True]
-  for mode in modes:
-    run_suite(mode)
+  if args.sparse:
+    run_suite(True)
+  else:
+    run_suite(False, 'normal')
+    run_suite(False, 'qr')
+    run_suite(False, 'svd')
+    run_suite(True)
 
   rng, A, D, b = make_problem(args.dim, 5)
   try:
@@ -435,6 +539,76 @@ if __name__ == '__main__':
   except AssertionError:
     rejected = True
   check('solveSparse rejects dense Jacobian', rejected)
+
+  def rejects(fn):
+    try:
+      fn()
+      return False
+    except AssertionError:
+      return True
+
+  rng, A, D, b = make_problem(args.dim, 6)
+  check('solveDense rejects unknown factor', rejects(lambda: solveDense(linear_residual(A, b, False), x0 = np.zeros(args.dim), factor = 'lu')))
+  check('solveDense rejects factor on sparse Jacobian', rejects(lambda: solveDense(linear_residual(A, b, True), x0 = np.zeros(args.dim), factor = 'qr')))
+  check('solveSparse rejects factor qr', rejects(lambda: solveSparse(linear_residual(A, b, True), x0 = np.zeros(args.dim), factor = 'qr')))
+
+  n = args.dim
+  rng = np.random.default_rng(7)
+  U, _ = np.linalg.qr(rng.standard_normal((2 * n, n)))
+  V, _ = np.linalg.qr(rng.standard_normal((n, n)))
+  s = np.logspace(0.0, -6.0, n)
+  Jill = U @ np.diag(s) @ V.T
+  bill = rng.standard_normal(2 * n)
+  xill = np.linalg.lstsq(Jill, bill, rcond = None)[0]
+  Rill = lambda x: (Jill @ x - bill, Jill)
+  errs = {}
+  for f in ['normal', 'qr', 'svd']:
+    res = solveDense(Rill, x0 = np.zeros(n), eta = 1.0, epstop = 1.0e-8, kmax = 20, lam = 1.0e-24, lam_mode = 'absolute', factor = f)
+    errs[f] = relerr(res['x'], xill)
+  check('dense-qr/svd accuracy on cond 1e6', errs['qr'] < 1.0e-8 and errs['svd'] < 1.0e-8 and errs['normal'] > errs['qr'], 'relerr normal = {:.2e}, qr = {:.2e}, svd = {:.2e}'.format(errs['normal'], errs['qr'], errs['svd']))
+
+  m = max(n // 2, 2)
+  Jw = rng.standard_normal((m, n))
+  bw = rng.standard_normal(m)
+  xw = np.linalg.lstsq(Jw, bw, rcond = None)[0]
+  Rw = lambda x: (Jw @ x - bw, Jw)
+  for f in ['qr', 'svd']:
+    res = solveDense(Rw, x0 = np.zeros(n), eta = 1.0, epstop = 1.0e-8, kmax = 50, factor = f)
+    check('dense-' + f + ' wide Jacobian, damped', res['converged'] and relerr(res['x'], xw) < 1.0e-6, 'iters = {}'.format(res['iters']))
+
+  Ar = rng.standard_normal((2 * n, n - 1))
+  Jr = np.hstack((Ar, Ar[:, :1]))
+  br = rng.standard_normal(2 * n)
+  xr = np.linalg.lstsq(Jr, br, rcond = None)[0]
+  Rr = lambda x: (Jr @ x - br, Jr)
+  for f in ['qr', 'svd']:
+    res = solveDense(Rr, x0 = np.zeros(n), eta = 1.0, epstop = 1.0e-8, kmax = 50, lam = 0.0, lam_mode = 'absolute', factor = f)
+    ok = res['converged'] and relerr(res['x'], xr) < 1.0e-8
+    if f == 'svd':
+      sv = np.linalg.svd(Jr, compute_uv = False)
+      ok = ok and res['rank'] == n - 1 and res['svals'].size == n and np.allclose(res['svals'], sv, rtol = 1.0e-8, atol = 1.0e-12)
+    check('dense-' + f + ' rank-deficient, lam = 0', ok, 'iters = {}'.format(res['iters']))
+
+  rng, A, D, b = make_problem(args.dim, 2)
+  Ad = A.toarray()
+  C = rng.standard_normal((2, args.dim))
+  d = C @ rng.standard_normal(args.dim)
+  K = np.block([[Ad.T @ Ad, C.T], [C, np.zeros((2, 2))]])
+  sol = np.linalg.solve(K, np.hstack((Ad.T @ b, d)))
+  Cdup = np.vstack((C, C[:1]))
+  ddup = np.hstack((d, d[:1]))
+  for f in ['qr', 'svd']:
+    res = solveDense(linear_residual(A, b, False), x0 = rng.standard_normal(args.dim), constraints = (Cdup, ddup), epstop = args.eps, factor = f)
+    check('dense-' + f + ' duplicated constraint row', res['converged'] and relerr(res['x'], sol[:args.dim]) < 100.0 * args.eps and res['resC'] < 100.0 * args.eps)
+
+  dinc = np.hstack((d, d[:1] + 1.0))
+  for f in ['qr', 'svd']:
+    res = solveDense(linear_residual(A, b, False), x0 = np.zeros(args.dim), constraints = (Cdup, dinc), kmax = 10, factor = f)
+    check('dense-' + f + ' inconsistent constraints reported', (not res['converged']) and res['resC'] > 0.1, 'resC = {:.3e}'.format(res['resC']))
+
+  res = solve(linear_residual(A, b, False), x0 = np.zeros(args.dim), eta = 1.0, epstop = args.eps, factor = 'svd')
+  xls = np.linalg.lstsq(Ad, b, rcond = None)[0]
+  check('dispatcher factor = svd', res['converged'] and res['factor'] == 'svd' and relerr(res['x'], xls) < 100.0 * args.eps)
 
   print()
   if failures:
