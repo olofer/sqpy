@@ -331,8 +331,8 @@ def solveSparse(F, E, f, x0 = None, fstype = 1, kmax = 50, epstop = 1.0e-6, eta 
 
   normginf = np.max(np.abs(g))
   normfinf = np.max(np.abs(f))
-  normEinf = np.max(np.abs(E.data)) 
-  normHinf = np.max(np.abs(H.data))
+  normEinf = np.max(np.abs(E.data), initial = 0.0) 
+  normHinf = np.max(np.abs(H.data), initial = 0.0)
   etainf = np.max([normginf, normfinf, normEinf, normHinf]) 
 
   thrL = (1.0 + normginf) * epstop[0]
@@ -499,9 +499,9 @@ def solveDenseOrSparseEq(F, E, f, C, d, x0 = None, y0 = None, kmax = 50, epstop 
   normginf = np.max(np.abs(g))
   normdinf = np.max(np.abs(d))
   normfinf = np.max(np.abs(f))
-  normCinf = np.max(np.abs(C.data)) if isSparseC else np.max(np.abs(C))
-  normEinf = np.max(np.abs(E.data)) if isSparseE else np.max(np.abs(E))
-  normHinf = np.max(np.abs(H.data)) if isSparseH else np.max(np.abs(H))
+  normCinf = np.max(np.abs(C.data), initial = 0.0) if isSparseC else np.max(np.abs(C))
+  normEinf = np.max(np.abs(E.data), initial = 0.0) if isSparseE else np.max(np.abs(E))
+  normHinf = np.max(np.abs(H.data), initial = 0.0) if isSparseH else np.max(np.abs(H))
   etainf = np.max([normginf, normdinf, normfinf, normEinf, normHinf, normCinf]) 
 
   thrE = (1.0 + normdinf) * epstop[0]
